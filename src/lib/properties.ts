@@ -1,6 +1,12 @@
 import "server-only";
 import { sql, ensureMigrated } from "./db";
 import { getUpstream, parseJson, upstreamGet, upstreamPost } from "./upstream";
+import { getJson, setJson, redisStorage } from "./redis";
+
+/** Redis: an account's whole property list is one value. */
+const propsKey = (upstreamId: string) => `mw:props:${upstreamId}`;
+const sortProps = (ps: Property[]) =>
+  ps.sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name));
 
 /**
  * The account's properties as last read from the PMS, so the admin can tick
@@ -18,6 +24,7 @@ export interface Property {
 }
 
 export async function listProperties(upstreamId: string): Promise<Property[]> {
+  if (redisStorage()) return sortProps((await getJson<Property[]>(propsKey(upstreamId))) ?? []);
   await ensureMigrated();
   const rows = await sql()`select * from upstream_property where upstream_id = ${upstreamId} order by active desc, name`;
   return rows.map((r) => ({
@@ -75,6 +82,16 @@ export async function refreshProperties(upstreamId: string): Promise<{ count: nu
         });
       if (rows.length < 100) break;
     }
+  }
+  if (redisStorage()) {
+    const now = new Date().toISOString();
+    const byId = new Map(((await getJson<Property[]>(propsKey(upstreamId))) ?? []).map((p) => [p.id, { ...p, active: false }]));
+    for (const f of found) {
+      if (!f.id) continue;
+      byId.set(f.id, { id: f.id, parentId: f.parent ?? "", name: f.name, address: f.address, active: true, fetchedAt: now });
+    }
+    await setJson(propsKey(upstreamId), sortProps(Array.from(byId.values())));
+    return { count: found.length };
   }
   await ensureMigrated();
   await sql().begin(async (tx) => {

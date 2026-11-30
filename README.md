@@ -96,7 +96,7 @@ face deploy-ul în contul lui Vercel, din codul de aici, pe una din trei căi.
 
 **B. Din repository-ul public, cu butonul Vercel** (cât timp repository-ul e public)
 Deschideți
-`https://vercel.com/new/clone?repository-url=https://github.com/hubosrepo/pms-middlewware&env=DATABASE_URL,ADMIN_USER,ADMIN_PASSWORD,SESSION_SECRET,ENCRYPTION_KEY`.
+`https://vercel.com/new/clone?repository-url=https://github.com/hubosrepo/pms-middlewware&env=ADMIN_USER,ADMIN_PASSWORD,SESSION_SECRET,ENCRYPTION_KEY`.
 Vercel face o copie a codului în contul de Git al managerului și cere variabilele direct în pagină.
 Copia nu mai are legătură cu repository-ul de aici: o versiune nouă se aduce de mână.
 
@@ -106,12 +106,16 @@ care se redeployează la fiecare push pe `main`.
 Pe oricare cale:
 
 1. Framework: Next.js (detectat singur), fără alte setări de build.
-2. O bază de date Postgres pe **Nile** (vezi mai jos). Tabelele se creează singure la prima cerere.
+2. Unde își păstrează datele - una din două (vezi „Stocarea" mai jos):
+   - **Upstash Redis din Vercel Marketplace** (recomandat, cel mai simplu): un clic din proiect,
+     variabilele se pun singure;
+   - **Postgres pe Nile**: tabelele se creează singure la prima cerere.
 3. Variabilele de mediu (Settings → Environment Variables, mediul Production):
 
 | Variabilă | Ce este |
 | --- | --- |
-| `DATABASE_URL` | Adresa bazei Nile (connection string-ul Postgres) |
+| `KV_REST_API_URL` + `KV_REST_API_TOKEN` | Upstash Redis - puse singure de integrarea din Vercel Marketplace (sau `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`, pentru o bază făcută pe upstash.com) |
+| `DATABASE_URL` | Sau: adresa bazei Postgres (Nile). Când e setată, are prioritate față de Redis. |
 | `ADMIN_USER` | Utilizatorul administratorului |
 | `ADMIN_PASSWORD` | Parola administratorului |
 | `SESSION_SECRET` | Un șir aleatoriu lung (min. 16 caractere): semnează sesiunea și token-urile emise |
@@ -124,7 +128,36 @@ cer automat altele). Schimbarea lui `ENCRYPTION_KEY` face ilizibile cheile PMS s
 
 4. Redeploy după ce variabilele sunt salvate (Vercel le citește la build).
 
-### Baza de date: Nile
+### Stocarea: Upstash Redis sau Postgres
+
+Middleware-ul păstrează puține date: conturile PMS (cheia originală criptată), proprietățile
+citite, cheile date către HubOS, token-ul PMS-ului (ca să nu ceară unul nou la fiecare apel -
+Guesty dă doar ~5 pe zi), cursoarele de paginare și jurnalul ultimelor cereri. Pentru ele
+ajunge o bază Redis; nu e nevoie de Postgres.
+
+Alegerea se face singură: cu `DATABASE_URL` setată se folosește Postgres, altfel Redis, dacă
+variabilele Upstash sunt setate. Antetul paginii de administrare arată care e folosită. Datele
+nu se mută singure dintr-una în alta: schimbarea stocării înseamnă conturile și cheile refăcute.
+
+#### Upstash Redis (recomandat)
+
+1. În proiectul Vercel: **Storage → Create Database → Upstash** (Marketplace) → **Redis**,
+   o regiune în UE (de ex. `eu-central-1`, Frankfurt), planul gratuit.
+2. Conectați baza la proiect (mediul Production). Vercel adaugă singur `KV_REST_API_URL` și
+   `KV_REST_API_TOKEN` (și variante `UPSTASH_REDIS_*` / `KV_URL`, pe care middleware-ul le
+   recunoaște sau le ignoră).
+3. Nu setați `DATABASE_URL`. Redeploy, apoi `https://<deployment>.vercel.app/admin`.
+
+Ce se păstrează unde: fiecare cont, cheie și listă de proprietăți e o valoare JSON (`mw:up:*`,
+`mw:key:*`, `mw:props:*`); token-ul PMS-ului (`mw:tok:*`) se cere sub un lacăt (`SET NX`), astfel
+încât zece apeluri simultane cer **un singur** token; cursoarele expiră singure (o oră pentru
+Hostaway, 7 zile pentru PynBooking), jurnalul ține ultimele 500 de cereri ale fiecărei chei, 30 de zile.
+
+Consum: o cerere a HubOS-ului costă în jur de 7 comenzi Redis (cheia, token-ul, jurnalul,
+cursorul). Planul gratuit Upstash are o limită lunară de comenzi - verificați-o pe pagina lor
+de prețuri față de volumul de sincronizare; peste ea, planul cu plată per comandă.
+
+#### Postgres pe Nile
 
 1. Cont pe [thenile.dev](https://www.thenile.dev) → **Create database** (numele, de ex. `pms-middleware`,
    și o regiune în UE - `aws-eu-central-1`).
@@ -151,8 +184,9 @@ pnpm dev                     # http://localhost:3000/admin
 pnpm typecheck && pnpm lint && pnpm build
 ```
 
-Testat local cu un Postgres și un PMS simulat pentru fiecare PMS (care aplică filtrele, paginarea,
+Testat local, pe ambele stocări - un Postgres și un Redis real în spatele unei imitații a API-ului REST Upstash - cu un PMS simulat pentru fiecare PMS (care aplică filtrele, paginarea,
 cursorul pozițional `afterId` al Hostaway și cursorul PynBooking): fiecare mod de paginare al HubOS întoarce exact rezervările
 și proprietățile permise, în ordinea PMS-ului. **Netestat încă pe un cont Guesty, Hostaway sau
 PynBooking real.** În special, filtrul `$in` pe `listingId` la `/reservations` (Guesty) trebuie confirmat
-pe contul real: jurnalul cheii arată „safety net dropped rows” dacă Guesty l-ar ignora.
+pe contul real: jurnalul cheii arată „safety net dropped rows” dacă Guesty l-ar ignora. Nici
+Upstash nu a fost încercat cu un cont real (doar protocolul lui REST, imitat).

@@ -2,6 +2,7 @@ import "server-only";
 import { sql, ensureMigrated } from "./db";
 import { hmac, randomId, randomToken, safeEqual, sha256 } from "./crypto";
 import type { Pms } from "./pms";
+import { getJson, mgetJson, pipe, r as redis, setJson, redisStorage } from "./redis";
 
 /**
  * The keys handed to HubOS: a client id + secret pair, each limited to the
@@ -30,12 +31,41 @@ type Row = {
   secret_hash: string;
   allowed: string[];
   token_version: number;
-  revoked_at: Date | null;
-  last_used_at: Date | null;
-  created_at: Date;
+  revoked_at: Date | string | null;
+  last_used_at: Date | string | null;
+  created_at: Date | string;
 };
 
-const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null);
+/** Redis keys: a key's row, every key, an account's keys, the client-id index, last use. */
+const RK = {
+  key: (id: string) => `mw:key:${id}`,
+  all: "mw:keys",
+  ofUp: (upstreamId: string) => `mw:keys:up:${upstreamId}`,
+  client: (clientId: string) => `mw:keyclient:${clientId}`,
+  used: (id: string) => `mw:used:${id}`,
+};
+
+async function redisKeys(ids: string[]): Promise<Row[]> {
+  if (!ids.length) return [];
+  const [rows, used] = await Promise.all([mgetJson<Row>(ids.map(RK.key)), redis<Array<string | null>>("MGET", ...ids.map(RK.used))]);
+  return rows.flatMap((row, i) => (row ? [{ ...row, last_used_at: used[i] ?? null }] : []));
+}
+
+const redisKey = async (id: string) => (await redisKeys([id]))[0] ?? null;
+
+/** Write a key's row back (Redis), the last use kept apart so a request never overwrites an admin's change. */
+async function putKey(row: Row): Promise<void> {
+  const { last_used_at: _ignored, ...rest } = row;
+  await setJson(RK.key(row.id), rest);
+}
+
+/** A key's account is live and of this PMS (Redis: the account row). */
+async function upstreamIsPms(upstreamId: string, pms: Pms): Promise<boolean> {
+  const u = await getJson<{ pms: Pms }>(`mw:up:${upstreamId}`);
+  return u?.pms === pms;
+}
+
+const iso = (d: Date | string | null) => (d ? new Date(d).toISOString() : null);
 const toKey = (r: Row): ApiKey => ({
   id: r.id,
   upstreamId: r.upstream_id,
@@ -51,6 +81,10 @@ const toKey = (r: Row): ApiKey => ({
 export const TOKEN_TTL_SEC = 24 * 3600;
 
 export async function listKeys(upstreamId?: string): Promise<ApiKey[]> {
+  if (redisStorage()) {
+    const ids = await redis<string[]>("ZRANGE", upstreamId ? RK.ofUp(upstreamId) : RK.all, 0, -1);
+    return (await redisKeys(ids)).map(toKey);
+  }
   await ensureMigrated();
   const rows = (upstreamId
     ? await sql()`select * from api_key where upstream_id = ${upstreamId} order by created_at`
@@ -59,6 +93,10 @@ export async function listKeys(upstreamId?: string): Promise<ApiKey[]> {
 }
 
 export async function getKey(id: string): Promise<ApiKey | null> {
+  if (redisStorage()) {
+    const row = await redisKey(id);
+    return row ? toKey(row) : null;
+  }
   await ensureMigrated();
   const rows = (await sql()`select * from api_key where id = ${id}`) as unknown as Row[];
   return rows[0] ? toKey(rows[0]) : null;
@@ -71,17 +109,47 @@ export async function createKey(upstreamId: string, label: string, allowed: stri
   const id = randomId("key");
   const clientId = `mw_${randomToken(12)}`;
   const secret = randomToken(32);
+  if (redisStorage()) {
+    const now = Date.now();
+    const row: Row = {
+      id,
+      upstream_id: upstreamId,
+      label,
+      client_id: clientId,
+      secret_hash: sha256(secret),
+      allowed: cleanIds(allowed),
+      token_version: 1,
+      revoked_at: null,
+      last_used_at: null,
+      created_at: new Date(now).toISOString(),
+    };
+    await pipe([
+      ["SET", RK.key(id), JSON.stringify(row)],
+      ["SET", RK.client(clientId), id],
+      ["ZADD", RK.all, now, id],
+      ["ZADD", RK.ofUp(upstreamId), now, id],
+    ]);
+    return { key: toKey(row), secret };
+  }
   await sql()`insert into api_key (id, upstream_id, label, client_id, secret_hash, allowed)
     values (${id}, ${upstreamId}, ${label}, ${clientId}, ${sha256(secret)}, ${cleanIds(allowed)})`;
   return { key: (await getKey(id))!, secret };
 }
 
+/** Change a stored key (Redis): read, change, write back. */
+async function editKey(id: string, change: (row: Row) => Row): Promise<void> {
+  const row = await redisKey(id);
+  if (row) await putKey(change(row));
+}
+
 export async function setKeyAllowed(id: string, allowed: string[]): Promise<void> {
+  if (redisStorage()) return editKey(id, (k) => ({ ...k, allowed: cleanIds(allowed) }));
   await ensureMigrated();
   await sql()`update api_key set allowed = ${cleanIds(allowed)} where id = ${id}`;
 }
 
 export async function renameKey(id: string, label: string): Promise<void> {
+  if (redisStorage()) return editKey(id, (k) => ({ ...k, label }));
   await ensureMigrated();
   await sql()`update api_key set label = ${label} where id = ${id}`;
 }
@@ -89,17 +157,44 @@ export async function renameKey(id: string, label: string): Promise<void> {
 export async function rotateSecret(id: string): Promise<string> {
   await ensureMigrated();
   const secret = randomToken(32);
+  if (redisStorage()) {
+    await editKey(id, (k) => ({ ...k, secret_hash: sha256(secret), token_version: k.token_version + 1 }));
+    return secret;
+  }
   await sql()`update api_key set secret_hash = ${sha256(secret)}, token_version = token_version + 1 where id = ${id}`;
   return secret;
 }
 
 export async function setRevoked(id: string, revoked: boolean): Promise<void> {
+  if (redisStorage()) {
+    return editKey(id, (k) =>
+      revoked
+        ? { ...k, revoked_at: k.revoked_at ?? new Date().toISOString(), token_version: k.token_version + 1 }
+        : { ...k, revoked_at: null },
+    );
+  }
   await ensureMigrated();
   if (revoked) await sql()`update api_key set revoked_at = now(), token_version = token_version + 1 where id = ${id}`;
   else await sql()`update api_key set revoked_at = null where id = ${id}`;
 }
 
+/** Every key of an account revoked (Redis) - when the account is removed. */
+export async function revokeKeysOf(upstreamId: string): Promise<void> {
+  const ids = await redis<string[]>("ZRANGE", RK.ofUp(upstreamId), 0, -1);
+  for (const id of ids) await setRevoked(id, true);
+}
+
 export async function deleteKey(id: string): Promise<void> {
+  if (redisStorage()) {
+    const row = await redisKey(id);
+    if (!row) return;
+    await pipe([
+      ["DEL", RK.key(id), RK.used(id), RK.client(row.client_id), `mw:log:${id}`, `mw:pynseen:${id}`],
+      ["ZREM", RK.all, id],
+      ["ZREM", RK.ofUp(row.upstream_id), id],
+    ]);
+    return;
+  }
   await ensureMigrated();
   await sql()`delete from api_key where id = ${id}`;
   await sql()`delete from walk_cursor where key_id = ${id}`;
@@ -108,6 +203,12 @@ export async function deleteKey(id: string): Promise<void> {
 /** The key a client id + secret pair names, if live and for this PMS. */
 export async function authenticateClient(clientId: string, secret: string, pms: Pms): Promise<ApiKey | null> {
   if (!clientId || !secret) return null;
+  if (redisStorage()) {
+    const id = await redis<string | null>("GET", RK.client(clientId));
+    const row = id ? await redisKey(id) : null;
+    if (!row || row.revoked_at || !(await upstreamIsPms(row.upstream_id, pms))) return null;
+    return safeEqual(sha256(secret), row.secret_hash) ? toKey(row) : null;
+  }
   await ensureMigrated();
   const rows = (await sql()`
     select k.* from api_key k join upstream u on u.id = k.upstream_id
@@ -134,6 +235,11 @@ export async function keyForToken(token: string, pms: Pms): Promise<ApiKey | nul
     return null;
   }
   if (!p || typeof p.e !== "number" || p.e * 1000 < Date.now()) return null;
+  if (redisStorage()) {
+    const row = await redisKey(String(p.k));
+    if (!row || row.revoked_at || row.token_version !== p.v || !(await upstreamIsPms(row.upstream_id, pms))) return null;
+    return toKey(row);
+  }
   await ensureMigrated();
   const rows = (await sql()`
     select k.* from api_key k join upstream u on u.id = k.upstream_id
@@ -145,5 +251,9 @@ export async function keyForToken(token: string, pms: Pms): Promise<ApiKey | nul
 }
 
 export async function touchKey(id: string): Promise<void> {
+  if (redisStorage()) {
+    await redis("SET", RK.used(id), new Date().toISOString()).catch(() => undefined);
+    return;
+  }
   await sql()`update api_key set last_used_at = now() where id = ${id} and (last_used_at is null or last_used_at < now() - interval '1 minute')`.catch(() => undefined);
 }

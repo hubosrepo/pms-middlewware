@@ -1,6 +1,7 @@
 import "server-only";
 import { createHash } from "node:crypto";
-import { sql } from "@/lib/db";
+import { markPynSeen, readPynCursor, savePynCursor, wasPynSeen } from "@/lib/cursors";
+import { listProperties } from "@/lib/properties";
 import type { ApiKey } from "@/lib/keys";
 import { logRequest } from "@/lib/log";
 import { parseJson, upstreamPost, UpstreamAuthError, type Upstream } from "@/lib/upstream";
@@ -86,8 +87,7 @@ export async function pynbookingProxy(req: Request, segments: string[], key: Api
     if (path === "api-client/reservation/find") {
       const out = await walkReservations(key.id, body, allowed, call, started);
       if (out.bookings.length) {
-        const rows = out.bookings.map((b) => ({ key_id: key.id, reservation_id: str(b.id) })).filter((r) => r.reservation_id);
-        if (rows.length) await sql()`insert into pyn_seen ${sql()(rows, "key_id", "reservation_id")} on conflict do nothing`.catch(() => undefined);
+        await markPynSeen(key.id, out.bookings.map((b) => str(b.id)));
       }
       await log(200, { rowsIn: out.seen, rowsOut: out.bookings.length });
       return pynEnvelope({ bookings: out.bookings, cursor: out.cursor, has_more: out.hasMore });
@@ -95,10 +95,7 @@ export async function pynbookingProxy(req: Request, segments: string[], key: Api
 
     if (path === "api-client/reservation/listReservationItems") {
       const id = str(body.id);
-      const seen = id
-        ? await sql()`select 1 from pyn_seen where key_id = ${key.id} and reservation_id = ${id}`
-        : [];
-      if (!seen.length) throw new PynError(404, "not_found", "Reservation not found.");
+      if (!id || !(await wasPynSeen(key.id, id))) throw new PynError(404, "not_found", "Reservation not found.");
       const data = await call("/api-client/reservation/listReservationItems/", body);
       await log(200);
       return pynEnvelope(data);
@@ -131,12 +128,10 @@ async function allowedProperties(upstreamId: string, allowed: Set<string>, call:
   const ids = [...allowed];
   const out = new Set<string>();
   if (ids.length) {
-    const rows = await sql()`
-      select property_id, parent_id from upstream_property
-      where upstream_id = ${upstreamId} and property_id in ${sql()(ids)}
-    `;
-    for (const r of rows) if (r.parent_id) out.add(String(r.parent_id));
-    if (rows.length && rows.every((r) => r.parent_id)) return out;
+    const want = new Set(ids);
+    const rows = (await listProperties(upstreamId)).filter((p) => want.has(p.id));
+    for (const r of rows) if (r.parentId) out.add(r.parentId);
+    if (rows.length && rows.every((r) => r.parentId)) return out;
   }
   const data = await call("/api-client/room/list/", {});
   for (const r of (Array.isArray(data.items) ? data.items : []) as Raw[]) {
@@ -165,26 +160,17 @@ async function walkReservations(
   let upstreamCursor: string | null = null;
   let skip = 0;
   if (asked !== undefined && asked !== null && asked !== "") {
-    const rows = await sql()`
-      select upstream_cursor, skip, query_hash from pyn_cursor where id = ${Number(asked) || 0} and key_id = ${keyId}
-    `;
-    const r = rows[0];
+    const r = await readPynCursor(keyId, Number(asked) || 0);
     if (!r) throw new PynError(400, "invalid_cursor", "Unknown or expired cursor.");
-    if (r.query_hash !== hash) throw new PynError(400, "invalid_cursor", "The cursor belongs to another query.");
-    upstreamCursor = r.upstream_cursor || null;
-    skip = Number(r.skip) || 0;
+    if (r.hash !== hash) throw new PynError(400, "invalid_cursor", "The cursor belongs to another query.");
+    upstreamCursor = r.upstreamCursor || null;
+    skip = r.skip;
   }
   if (!allowed.size) return { bookings: [], cursor: null, hasMore: false, seen: 0 };
 
   const out: Raw[] = [];
   let seen = 0;
-  const save = async (c: string | null, s: number) => {
-    const rows = await sql()`
-      insert into pyn_cursor (key_id, query_hash, upstream_cursor, skip)
-      values (${keyId}, ${hash}, ${c ?? ""}, ${s}) returning id
-    `;
-    return Number(rows[0].id);
-  };
+  const save = (c: string | null, s: number) => savePynCursor(keyId, { upstreamCursor: c ?? "", skip: s, hash });
   for (let n = 0; ; n++) {
     const data = await call("/api-client/reservation/find/", {
       ...filters,

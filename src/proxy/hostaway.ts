@@ -1,6 +1,6 @@
 import "server-only";
 import { createHash } from "node:crypto";
-import { sql } from "@/lib/db";
+import { rememberWalk, walkFrom } from "@/lib/cursors";
 import type { ApiKey } from "@/lib/keys";
 import { logRequest } from "@/lib/log";
 import { parseJson, upstreamGet, UpstreamAuthError, type Upstream } from "@/lib/upstream";
@@ -198,14 +198,9 @@ async function walkOffset(keyId: string, q: URLSearchParams, limit: number, allo
   base.sort();
   const hash = createHash("sha256").update(base.toString()).digest("hex").slice(0, 32);
   // Resume from the nearest remembered position at or before the target.
-  const known = (await sql()`
-    select allowed_offset, upstream_offset from walk_cursor
-    where key_id = ${keyId} and query_hash = ${hash} and allowed_offset <= ${target}
-      and created_at > now() - interval '1 hour'
-    order by allowed_offset desc limit 1
-  `.catch(() => [])) as unknown as Array<{ allowed_offset: number; upstream_offset: number }>;
-  let allowedPos = known[0]?.allowed_offset ?? 0;
-  let upstreamPos = known[0]?.upstream_offset ?? 0;
+  const known = await walkFrom(keyId, hash, target);
+  let allowedPos = known.allowed;
+  let upstreamPos = known.upstream;
   const rows: Row[] = [];
   let seen = 0;
   for (let n = 0; ; n++) {
@@ -223,11 +218,7 @@ async function walkOffset(keyId: string, q: URLSearchParams, limit: number, allo
       allowedPos++;
       if (rows.length === limit) {
         const next = upstreamPos + i + 1;
-        await sql()`
-          insert into walk_cursor (key_id, query_hash, allowed_offset, upstream_offset)
-          values (${keyId}, ${hash}, ${target + limit}, ${next})
-          on conflict (key_id, query_hash, allowed_offset) do update set upstream_offset = excluded.upstream_offset, created_at = now()
-        `.catch(() => undefined);
+        await rememberWalk(keyId, hash, target + limit, next);
         return { rows, seen };
       }
     }

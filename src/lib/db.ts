@@ -1,5 +1,6 @@
 import "server-only";
 import postgres from "postgres";
+import { redisStorage } from "./redis";
 
 /**
  * One Postgres client per process, and the schema applied by the app itself on
@@ -104,6 +105,8 @@ const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
 let migrated: Promise<void> | null = null;
 
 export function ensureMigrated(): Promise<void> {
+  // Redis keeps no schema.
+  if (redisStorage()) return Promise.resolve();
   if (!migrated) {
     migrated = run().catch((e) => {
       migrated = null;
