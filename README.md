@@ -80,7 +80,32 @@ rânduri trimise, apeluri la PMS, durata) și apare pe pagina cheii. Jurnalul se
 
 ## Deployment pe Vercel
 
-1. Un proiect Vercel nou din acest repository (Framework: Next.js).
+Proiectul Vercel NU are nevoie de o legătură permanentă cu acest repository: managerul își
+face deploy-ul în contul lui Vercel, din codul de aici, pe una din trei căi.
+
+**A. Din fișierul ZIP, fără Git** (nicio legătură cu GitHub)
+1. Codul ca ZIP: pe GitHub, **Code → Download ZIP** (sau primit de la noi), dezarhivat.
+2. În folderul dezarhivat, cu Node 20+:
+   ```bash
+   npx vercel@latest deploy --prod
+   ```
+   Vercel cere autentificarea în contul lui și creează proiectul (Framework: Next.js, detectat singur).
+3. Variabilele de mai jos se pun în Vercel (Project → Settings → Environment Variables), apoi
+   `npx vercel@latest deploy --prod` din nou. O versiune nouă a middleware-ului = același pas cu
+   noul ZIP.
+
+**B. Din repository-ul public, cu butonul Vercel** (cât timp repository-ul e public)
+Deschideți
+`https://vercel.com/new/clone?repository-url=https://github.com/hubosrepo/pms-middlewware&env=DATABASE_URL,ADMIN_USER,ADMIN_PASSWORD,SESSION_SECRET,ENCRYPTION_KEY`.
+Vercel face o copie a codului în contul de Git al managerului și cere variabilele direct în pagină.
+Copia nu mai are legătură cu repository-ul de aici: o versiune nouă se aduce de mână.
+
+**C. Legat de repository** (doar pentru noi): un proiect Vercel importat din acest repository,
+care se redeployează la fiecare push pe `main`.
+
+Pe oricare cale:
+
+1. Framework: Next.js (detectat singur), fără alte setări de build.
 2. O bază de date Postgres pe **Nile** (vezi mai jos). Tabelele se creează singure la prima cerere.
 3. Variabilele de mediu (Settings → Environment Variables, mediul Production):
 
