@@ -5,7 +5,7 @@ import { revalidatePath } from "next/cache";
 import { requireAdmin } from "@/lib/session";
 import { randomId } from "@/lib/crypto";
 import { isPms } from "@/lib/pms";
-import { deleteUpstream, getUpstream, parseJson, saveUpstream, upstreamGet, upstreamToken } from "@/lib/upstream";
+import { deleteUpstream, getUpstream, parseJson, saveUpstream, upstreamGet, upstreamPost, upstreamToken } from "@/lib/upstream";
 import { refreshProperties } from "@/lib/properties";
 import { createKey, deleteKey, renameKey, rotateSecret, setKeyAllowed, setRevoked } from "@/lib/keys";
 
@@ -78,10 +78,19 @@ export async function testUpstreamAction(f: FormData) {
   try {
     // The cached token: Guesty allows ~5 new ones a day, a test must not spend one.
     await upstreamToken(id);
-    const res = await upstreamGet(u, "listings", new URLSearchParams(u.pms === "guesty" ? { limit: "1", fields: "_id" } : { limit: "1" }));
-    if (res.status >= 400) throw new Error(`${res.status} ${res.text.slice(0, 200)}`);
-    const j = parseJson(res.text) as { count?: number } | null;
-    back = `test=${encodeURIComponent(`Conectat. ${typeof j?.count === "number" ? `Contul are ${j.count} proprietăți.` : ""}`)}`;
+    let count: number | null = null;
+    if (u.pms === "pynbooking") {
+      const res = await upstreamPost(u, "/api-client/room/list/", {});
+      const env = parseJson(res.text) as { status?: string; data?: { items?: unknown[] } } | null;
+      if (res.status >= 400 || env?.status === "error") throw new Error(`${res.status} ${res.text.slice(0, 200)}`);
+      count = env?.data?.items?.length ?? 0;
+    } else {
+      const res = await upstreamGet(u, "listings", new URLSearchParams(u.pms === "guesty" ? { limit: "1", fields: "_id" } : { limit: "1" }));
+      if (res.status >= 400) throw new Error(`${res.status} ${res.text.slice(0, 200)}`);
+      const j = parseJson(res.text) as { count?: number } | null;
+      count = typeof j?.count === "number" ? j.count : null;
+    }
+    back = `test=${encodeURIComponent(`Conectat. ${count !== null ? `Contul are ${count} proprietăți.` : ""}`)}`;
   } catch (e) {
     back = `error=${encodeURIComponent("Testul a eșuat: " + msg(e))}`;
   }

@@ -1,6 +1,6 @@
 import "server-only";
 import { sql, ensureMigrated } from "./db";
-import { getUpstream, parseJson, upstreamGet } from "./upstream";
+import { getUpstream, parseJson, upstreamGet, upstreamPost } from "./upstream";
 
 /**
  * The account's properties as last read from the PMS, so the admin can tick
@@ -9,6 +9,8 @@ import { getUpstream, parseJson, upstreamGet } from "./upstream";
  */
 export interface Property {
   id: string;
+  /** The property (hotel) a PynBooking room belongs to; '' for the others. */
+  parentId: string;
   name: string;
   address: string;
   active: boolean;
@@ -20,6 +22,7 @@ export async function listProperties(upstreamId: string): Promise<Property[]> {
   const rows = await sql()`select * from upstream_property where upstream_id = ${upstreamId} order by active desc, name`;
   return rows.map((r) => ({
     id: r.property_id,
+    parentId: r.parent_id ?? "",
     name: r.name,
     address: r.address,
     active: r.active,
@@ -33,8 +36,20 @@ const str = (v: unknown) => (v === null || v === undefined ? "" : String(v));
 export async function refreshProperties(upstreamId: string): Promise<{ count: number }> {
   const u = await getUpstream(upstreamId);
   if (!u) throw new Error("Unknown account.");
-  const found: Array<{ id: string; name: string; address: string }> = [];
-  if (u.pms === "guesty") {
+  const found: Array<{ id: string; name: string; address: string; parent?: string }> = [];
+  if (u.pms === "pynbooking") {
+    // One call lists every room; a room's property is its "parent".
+    const res = await upstreamPost(u, "/api-client/room/list/", {});
+    const env = parseJson(res.text) as { status?: string; data?: { items?: unknown[] } } | null;
+    if (res.status >= 400 || env?.status === "error") throw new Error(`PynBooking ${res.status}: ${res.text.slice(0, 300)}`);
+    for (const r of (env?.data?.items ?? []) as Array<Record<string, any>>)
+      found.push({
+        id: str(r.id),
+        name: str(r.name) || str(r.id),
+        address: [str(r.property?.name), str(r.room_type?.name)].filter(Boolean).join(" · "),
+        parent: str(r.property?.id),
+      });
+  } else if (u.pms === "guesty") {
     let after = "";
     for (let page = 0; page < 200; page++) {
       const p = new URLSearchParams({ limit: "100", sort: "_id", fields: "_id nickname title address.full" });
@@ -66,10 +81,10 @@ export async function refreshProperties(upstreamId: string): Promise<{ count: nu
     await tx`update upstream_property set active = false where upstream_id = ${upstreamId}`;
     for (const f of found) {
       if (!f.id) continue;
-      await tx`insert into upstream_property (upstream_id, property_id, name, address, active, fetched_at)
-        values (${upstreamId}, ${f.id}, ${f.name}, ${f.address}, true, now())
+      await tx`insert into upstream_property (upstream_id, property_id, name, address, parent_id, active, fetched_at)
+        values (${upstreamId}, ${f.id}, ${f.name}, ${f.address}, ${f.parent ?? ""}, true, now())
         on conflict (upstream_id, property_id) do update set name = excluded.name, address = excluded.address,
-          active = true, fetched_at = now()`;
+          parent_id = excluded.parent_id, active = true, fetched_at = now()`;
     }
   });
   return { count: found.length };

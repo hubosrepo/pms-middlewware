@@ -26,7 +26,7 @@ export function PmsFields({ pmsList, defaults, fixed }: { pmsList: Pms[]; defaul
         )}
         <label className="f">
           {d.idLabel}
-          <input name="clientId" placeholder={pms === "guesty" ? "ex. 0oa1b2c3d4…" : "ex. 12345"} required />
+          <input name="clientId" placeholder={pms === "guesty" ? "ex. 0oa1b2c3d4…" : pms === "hostaway" ? "ex. 12345" : "ex. client_abc123"} required />
         </label>
         <label className="f">
           {d.secretLabel}

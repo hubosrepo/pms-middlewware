@@ -79,6 +79,26 @@ const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
       `create index if not exists request_log_key_at on request_log (key_id, at)`,
     ],
   },
+  {
+    id: "0002_pynbooking",
+    statements: [
+      `alter table upstream_property add column if not exists parent_id text not null default ''`,
+      `create table if not exists pyn_cursor (
+        id bigserial primary key,
+        key_id text not null,
+        query_hash text not null,
+        upstream_cursor text not null default '',
+        skip integer not null default 0,
+        created_at timestamptz not null default now()
+      )`,
+      `create table if not exists pyn_seen (
+        key_id text not null,
+        reservation_id text not null,
+        seen_at timestamptz not null default now(),
+        primary key (key_id, reservation_id)
+      )`,
+    ],
+  },
 ];
 
 let migrated: Promise<void> | null = null;

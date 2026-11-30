@@ -2,6 +2,24 @@ import "server-only";
 import { authenticateClient, issueToken, keyForToken, touchKey, TOKEN_TTL_SEC, type ApiKey } from "@/lib/keys";
 import type { Pms } from "@/lib/pms";
 import { getUpstream, type Upstream } from "@/lib/upstream";
+import { randomToken } from "@/lib/crypto";
+
+/** PynBooking's `version: "v2"` envelope. */
+export function pynEnvelope(data: unknown, status = 200, error?: { code: string; message: string }): Response {
+  return Response.json(
+    error
+      ? { status: "error", requestId: randomToken(9), data: null, error }
+      : { status: "success", requestId: randomToken(9), data },
+    { status, headers: { "cache-control": "no-store" } },
+  );
+}
+
+/** An error in the emulated PMS's own shape. */
+export function pmsError(pms: Pms, status: number, message: string, code = "error"): Response {
+  if (pms === "guesty") return Response.json({ error: { code: String(status), message } }, { status });
+  if (pms === "hostaway") return Response.json({ status: "fail", result: message }, { status });
+  return pynEnvelope(null, status, { code, message });
+}
 
 /**
  * The token endpoint each emulated PMS exposes: OAuth client_credentials, the
@@ -32,16 +50,23 @@ export async function tokenEndpoint(req: Request, pms: Pms): Promise<Response> {
       }
     }
   } catch {
-    return Response.json({ error: "invalid_request" }, { status: 400 });
+    return pms === "pynbooking"
+      ? pynEnvelope(null, 400, { code: "invalid_request", message: "The body could not be read." })
+      : Response.json({ error: "invalid_request" }, { status: 400 });
   }
   const key = await authenticateClient(clientId, secret, pms).catch(() => null);
   if (!key) {
-    return Response.json(
-      { error: "invalid_client", error_description: "Unknown client id or wrong secret (or a revoked key)." },
-      { status: 401 },
-    );
+    return pms === "pynbooking"
+      ? pynEnvelope(null, 401, { code: "client_not_found", message: "could not find the api client" })
+      : Response.json(
+          { error: "invalid_client", error_description: "Unknown client id or wrong secret (or a revoked key)." },
+          { status: 401 },
+        );
   }
   void touchKey(key.id);
+  if (pms === "pynbooking") {
+    return pynEnvelope({ accessToken: issueToken(key), expiresAt: new Date(Date.now() + TOKEN_TTL_SEC * 1000).toISOString() });
+  }
   return Response.json(
     { token_type: "Bearer", access_token: issueToken(key), expires_in: TOKEN_TTL_SEC, scope: pms === "guesty" ? "open-api" : "general" },
     { headers: { "cache-control": "no-store" } },
@@ -52,11 +77,7 @@ export async function tokenEndpoint(req: Request, pms: Pms): Promise<Response> {
 export async function authorize(req: Request, pms: Pms): Promise<{ key: ApiKey; upstream: Upstream } | Response> {
   const m = /^bearer\s+(.+)$/i.exec(req.headers.get("authorization") ?? "");
   const key = m ? await keyForToken(m[1].trim(), pms).catch(() => null) : null;
-  if (!key) {
-    return pms === "guesty"
-      ? Response.json({ error: { code: "UNAUTHORIZED", message: "Invalid or expired token." } }, { status: 401 })
-      : Response.json({ status: "fail", result: "Invalid or expired token." }, { status: 401 });
-  }
+  if (!key) return pmsError(pms, 401, "Invalid or expired token.", "access_token_invalid");
   const upstream = await getUpstream(key.upstreamId);
   if (!upstream) return Response.json({ error: "The key's PMS account no longer exists." }, { status: 401 });
   void touchKey(key.id);
@@ -65,7 +86,5 @@ export async function authorize(req: Request, pms: Pms): Promise<{ key: ApiKey; 
 
 /** Only reads go through. */
 export function readOnly(pms: Pms): Response {
-  return pms === "guesty"
-    ? Response.json({ error: { code: "METHOD_NOT_ALLOWED", message: "The middleware is read-only." } }, { status: 405 })
-    : Response.json({ status: "fail", result: "The middleware is read-only." }, { status: 405 });
+  return pmsError(pms, 405, "The middleware is read-only.", "method_not_allowed");
 }

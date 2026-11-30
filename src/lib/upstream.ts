@@ -107,25 +107,40 @@ const MARGIN_MS = 5 * 60_000;
 const COOLDOWN_MS = 30 * 60_000;
 
 async function mint(pms: Pms, tokenUrl: string, clientId: string, secret: string) {
-  const body = new URLSearchParams({
-    grant_type: "client_credentials",
-    scope: PMS_DEFAULTS[pms].scope,
-    client_id: clientId,
-    client_secret: secret,
-  });
-  const res = await fetch(tokenUrl, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-    body,
-    cache: "no-store",
-  });
+  const res =
+    pms === "pynbooking"
+      ? // PynBooking: a JSON POST, answered `{status, data: {accessToken, expiresAt}}`.
+        await fetch(tokenUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ clientId, clientSecret: secret }),
+          cache: "no-store",
+        })
+      : await fetch(tokenUrl, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+          body: new URLSearchParams({
+            grant_type: "client_credentials",
+            scope: PMS_DEFAULTS[pms].scope,
+            client_id: clientId,
+            client_secret: secret,
+          }),
+          cache: "no-store",
+        });
   const text = await res.text();
-  if (!res.ok) return { ok: false as const, error: `${res.status} ${text.slice(0, 300)}`, retryAfter: retryAfterMs(res) };
-  let json: { access_token?: string; expires_in?: number } = {};
-  try {
-    json = JSON.parse(text);
-  } catch {
-    /* handled below */
+  const json = (parseJson(text) ?? {}) as {
+    access_token?: string;
+    expires_in?: number;
+    status?: string;
+    data?: { accessToken?: string; expiresAt?: string };
+  };
+  if (!res.ok || json.status === "error") return { ok: false as const, error: `${res.status} ${text.slice(0, 300)}`, retryAfter: retryAfterMs(res) };
+  if (pms === "pynbooking") {
+    const token = json.data?.accessToken;
+    if (!token) return { ok: false as const, error: `no accessToken in ${text.slice(0, 200)}`, retryAfter: null };
+    const exp = Date.parse(String(json.data?.expiresAt ?? ""));
+    const life = Number.isFinite(exp) ? Math.round((exp - Date.now()) / 1000) : NaN;
+    return { ok: true as const, token, expiresIn: life >= 300 && life <= 86_400 ? life : 3600 };
   }
   if (!json.access_token) return { ok: false as const, error: `no access_token in ${text.slice(0, 200)}`, retryAfter: null };
   return { ok: true as const, token: json.access_token, expiresIn: json.expires_in ?? 3600 };
@@ -182,6 +197,23 @@ export async function upstreamGet(u: Upstream, path: string, params: URLSearchPa
     const token = await upstreamToken(u.id, attempt > 0);
     const res = await fetch(url, {
       headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      cache: "no-store",
+    });
+    const text = await res.text();
+    if (res.status === 401 && attempt === 0) continue;
+    return { status: res.status, headers: res.headers, text };
+  }
+}
+
+/** A JSON POST on the real PMS (PynBooking reads by POST), with one fresh-token retry on a 401. */
+export async function upstreamPost(u: Upstream, path: string, body: unknown): Promise<UpstreamResponse> {
+  const url = u.apiBaseUrl.replace(/\/+$/, "") + "/" + path.replace(/^\/+/, "");
+  for (let attempt = 0; ; attempt++) {
+    const token = await upstreamToken(u.id, attempt > 0);
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(body ?? {}),
       cache: "no-store",
     });
     const text = await res.text();

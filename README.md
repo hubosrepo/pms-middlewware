@@ -1,6 +1,6 @@
 # PMS Middleware
 
-Un intermediar între **HubOS** și API-ul unui PMS (**Guesty** sau **Hostaway**).
+Un intermediar între **HubOS** și API-ul unui PMS (**Guesty**, **Hostaway** sau **PynBooking** - toate PMS-urile pe care le folosește HubOS).
 Cheia API a unui PMS dă acces la **tot** contul managerului, inclusiv la proprietăți
 pe care nu trebuie să le vedem. Middleware-ul păstrează cheia originală și emite
 **chei proprii**, fiecare limitată la proprietățile bifate pentru ea. O cheie emulează
@@ -11,7 +11,7 @@ alt Base URL și alt Token URL.
 ## Cum funcționează
 
 1. Managerul (sau administratorul) intră în admin cu utilizatorul și parola din variabilele de mediu.
-2. Adaugă **contul PMS**: cheia originală (Guesty: Client ID + secret; Hostaway: Account ID + API key).
+2. Adaugă **contul PMS**: cheia originală (Guesty: Client ID + secret; Hostaway: Account ID + API key; PynBooking: Client ID + Client secret).
    Secretul se păstrează **criptat** (AES-256-GCM) și nu mai este afișat.
 3. **Citește proprietățile** contului din PMS.
 4. **Generează o cheie** pentru HubOS, bifând proprietățile pe care le vede.
@@ -29,6 +29,7 @@ proprietăți a unei chei se poate schimba oricând. Revocarea unei chei opreșt
 | --- | --- | --- |
 | Guesty | `https://<deployment>.vercel.app/guesty/v1` | `https://<deployment>.vercel.app/guesty/oauth2/token` |
 | Hostaway | `https://<deployment>.vercel.app/hostaway/v1` | `https://<deployment>.vercel.app/hostaway/v1/accessTokens` |
+| PynBooking | `https://<deployment>.vercel.app/pynbooking` | `https://<deployment>.vercel.app/pynbooking/access-token/generate` |
 
 Pagina contului și pagina cheii le arată cu adresa reală a deployment-ului, gata de copiat.
 
@@ -60,6 +61,16 @@ cale nelistată mai jos primește 403.
   rezervărilor au fost șterse.
 - `GET /listings/{id}[/calendar]`, `GET /reservations/{id}`: 404 pentru o proprietate nepermisă.
 
+**PynBooking** (toate apelurile sunt POST cu JSON, răspunsul în plicul `{status, requestId, data, error}`)
+- `POST /api-client/room/list/`: doar camerele permise.
+- `POST /api-client/reservation/find/`: PynBooking paginează cu un cursor și nu filtrează după cameră,
+  așa că middleware-ul parcurge paginile contului și păstrează rezervările camerelor permise până
+  umple `limit`. Cursorul întors e AL MIDDLEWARE-ULUI (`pyn_cursor`: cursorul PynBooking al paginii
+  și câte rânduri din ea au fost deja trecute), deci pagina următoare continuă exact de unde s-a oprit.
+- `POST /api-client/reservation/listReservationItems/`: doar pentru o rezervare dată deja acestei chei.
+- `POST /be/hotel/info/`: doar pentru proprietatea (hotelul) unei camere permise.
+- Orice alt endpoint: `403 access_validation_error`, ca la PynBooking pentru un endpoint neacordat cheii.
+
 Token-ul către PMS e emis o singură dată și păstrat (criptat) până expiră: Guesty permite
 doar ~5 token-uri pe zi pentru un Client ID. Un refuz e ținut minte 30 de minute, ca să nu
 fie cerut din nou la fiecare cerere.
@@ -70,12 +81,12 @@ rânduri trimise, apeluri la PMS, durata) și apare pe pagina cheii. Jurnalul se
 ## Deployment pe Vercel
 
 1. Un proiect Vercel nou din acest repository (Framework: Next.js).
-2. O bază Postgres (Neon, Vercel Postgres, Nile etc.). Tabelele se creează singure la prima cerere.
-3. Variabilele de mediu (Production):
+2. O bază de date Postgres pe **Nile** (vezi mai jos). Tabelele se creează singure la prima cerere.
+3. Variabilele de mediu (Settings → Environment Variables, mediul Production):
 
 | Variabilă | Ce este |
 | --- | --- |
-| `DATABASE_URL` | Adresa bazei Postgres |
+| `DATABASE_URL` | Adresa bazei Nile (connection string-ul Postgres) |
 | `ADMIN_USER` | Utilizatorul administratorului |
 | `ADMIN_PASSWORD` | Parola administratorului |
 | `SESSION_SECRET` | Un șir aleatoriu lung (min. 16 caractere): semnează sesiunea și token-urile emise |
@@ -86,6 +97,26 @@ Un șir aleatoriu: `openssl rand -base64 32`.
 Schimbarea lui `SESSION_SECRET` invalidează sesiunile și toate token-urile emise (clienții
 cer automat altele). Schimbarea lui `ENCRYPTION_KEY` face ilizibile cheile PMS salvate.
 
+4. Redeploy după ce variabilele sunt salvate (Vercel le citește la build).
+
+### Baza de date: Nile
+
+1. Cont pe [thenile.dev](https://www.thenile.dev) → **Create database** (numele, de ex. `pms-middleware`,
+   și o regiune în UE - `aws-eu-central-1`).
+2. În baza creată: **Settings → Connection** (sau butonul **Connect**) → **Generate credentials**.
+   Nile arată utilizatorul și parola o singură dată: copiați-le.
+3. Alegeți conexiunea **Postgres** și copiați connection string-ul, de forma
+   `postgres://<user>:<parola>@eu-central-1.db.thenile.dev:5432/pms-middleware`.
+   Adăugați `?sslmode=require` la final dacă nu e deja.
+4. Puneți-l în Vercel ca `DATABASE_URL` și faceți redeploy.
+5. Deschideți `https://<deployment>.vercel.app/admin`: la prima cerere aplicația își creează singură
+   tabelele (`schema_migrations` arată ce s-a aplicat). Nu e nevoie de nicio comandă SQL.
+
+Tabelele middleware-ului sunt tabele obișnuite (fără `tenant_id`), pe care Nile le acceptă ca
+„shared tables". Migrările folosesc doar forme pe care Nile le acceptă (`create table if not exists`,
+`add column if not exists`, indexuri pe coloane simple) - o migrare nouă trebuie să rămână la ele
+(Nile refuză blocurile `DO $$`, indexurile pe expresii și `alter column`).
+
 ## Dezvoltare
 
 ```bash
@@ -95,8 +126,8 @@ pnpm dev                     # http://localhost:3000/admin
 pnpm typecheck && pnpm lint && pnpm build
 ```
 
-Testat local cu un Postgres și un PMS simulat (care aplică filtrele, paginarea și cursorul
-pozițional `afterId` al Hostaway): fiecare mod de paginare al HubOS întoarce exact rezervările
-și proprietățile permise, în ordinea PMS-ului. **Netestat încă pe un cont Guesty sau Hostaway
-real.** În special, filtrul `$in` pe `listingId` la `/reservations` (Guesty) trebuie confirmat
+Testat local cu un Postgres și un PMS simulat pentru fiecare PMS (care aplică filtrele, paginarea,
+cursorul pozițional `afterId` al Hostaway și cursorul PynBooking): fiecare mod de paginare al HubOS întoarce exact rezervările
+și proprietățile permise, în ordinea PMS-ului. **Netestat încă pe un cont Guesty, Hostaway sau
+PynBooking real.** În special, filtrul `$in` pe `listingId` la `/reservations` (Guesty) trebuie confirmat
 pe contul real: jurnalul cheii arată „safety net dropped rows” dacă Guesty l-ar ignora.
