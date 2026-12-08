@@ -1,6 +1,6 @@
 # PMS Middleware
 
-Un intermediar între **HubOS** și API-ul unui PMS (**Guesty**, **Hostaway** sau **PynBooking** - toate PMS-urile pe care le folosește HubOS).
+Un intermediar între **HubOS** și API-ul unui PMS (**Guesty**, **Hostaway**, **PynBooking** sau **Rentzz** - toate PMS-urile pe care le folosește HubOS).
 Cheia API a unui PMS dă acces la **tot** contul managerului, inclusiv la proprietăți
 pe care nu trebuie să le vedem. Middleware-ul păstrează cheia originală și emite
 **chei proprii**, fiecare limitată la proprietățile bifate pentru ea. O cheie emulează
@@ -11,7 +11,7 @@ alt Base URL și alt Token URL.
 ## Cum funcționează
 
 1. Managerul (sau administratorul) intră în admin cu utilizatorul și parola din variabilele de mediu.
-2. Adaugă **contul PMS**: cheia originală (Guesty: Client ID + secret; Hostaway: Account ID + API key; PynBooking: Client ID + Client secret).
+2. Adaugă **contul PMS**: cheia originală (Guesty: Client ID + secret; Hostaway: Account ID + API key; PynBooking: Client ID + Client secret; Rentzz: doar cheia API, `{tenant}_…`).
    Secretul se păstrează **criptat** (AES-256-GCM) și nu mai este afișat.
 3. **Citește proprietățile** contului din PMS.
 4. **Generează o cheie** pentru HubOS, bifând proprietățile pe care le vede.
@@ -30,6 +30,10 @@ proprietăți a unei chei se poate schimba oricând. Revocarea unei chei opreșt
 | Guesty | `https://<deployment>.vercel.app/guesty/v1` | `https://<deployment>.vercel.app/guesty/oauth2/token` |
 | Hostaway | `https://<deployment>.vercel.app/hostaway/v1` | `https://<deployment>.vercel.app/hostaway/v1/accessTokens` |
 | PynBooking | `https://<deployment>.vercel.app/pynbooking` | `https://<deployment>.vercel.app/pynbooking/access-token/generate` |
+| Rentzz | `https://<deployment>.vercel.app/rentzz` | - (fără token: cheia merge în `X-API-KEY`) |
+
+La Rentzz cheia pusă în HubOS (câmpul **API key**) este Client ID-ul cheii, un punct și secretul
+(`mw_….<secret>`); pagina de generare o arată gata lipită.
 
 Pagina contului și pagina cheii le arată cu adresa reală a deployment-ului, gata de copiat.
 
@@ -70,6 +74,14 @@ cale nelistată mai jos primește 403.
 - `POST /api-client/reservation/listReservationItems/`: doar pentru o rezervare dată deja acestei chei.
 - `POST /be/hotel/info/`: doar pentru proprietatea (hotelul) unei camere permise.
 - Orice alt endpoint: `403 access_validation_error`, ca la PynBooking pentru un endpoint neacordat cheii.
+
+**Rentzz** (toate apelurile sunt GET cu interogări OData, cheia în `X-API-KEY`)
+- `GET /properties`: lista contului, păstrate doar proprietățile permise, ordonate după id;
+  `$skip` / `$top` ale clientului se aplică pe lista permisă.
+- `GET /properties/{id}`: 404 pentru o proprietate nepermisă.
+- `GET /short-term/tenants`: restricția intră în `$filter` (`propertyId in (…)`, adăugată la
+  filtrul clientului), deci paginarea rămâne exactă; rândurile sunt verificate încă o dată.
+- Orice alt endpoint: 403.
 
 Token-ul către PMS e emis o singură dată și păstrat (criptat) până expiră: Guesty permite
 doar ~5 token-uri pe zi pentru un Client ID. Un refuz e ținut minte 30 de minute, ca să nu

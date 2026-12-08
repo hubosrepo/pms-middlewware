@@ -1,7 +1,7 @@
 import "server-only";
 import { sql, ensureMigrated } from "./db";
 import { decrypt, encrypt } from "./crypto";
-import { PMS_DEFAULTS, type Pms } from "./pms";
+import { PMS_DEFAULTS, usesStaticKey, type Pms } from "./pms";
 import { getJson, mgetJson, pipe, r as redis, setJson, redisStorage } from "./redis";
 
 /**
@@ -301,10 +301,33 @@ export interface UpstreamResponse {
   text: string;
 }
 
-/** A GET on the real PMS, with one fresh-token retry on a 401. */
+/**
+ * The account's own secret, decrypted - for a PMS whose requests carry it
+ * (Rentzz's X-API-KEY). This module's own read; never handed to a page.
+ */
+async function upstreamSecret(id: string): Promise<string> {
+  if (redisStorage()) {
+    const row = await redisRow(id);
+    if (!row) throw new UpstreamAuthError("Unknown PMS account.");
+    return decrypt(row.secret_enc);
+  }
+  await ensureMigrated();
+  const rows = (await sql()`select secret_enc from upstream where id = ${id}`) as unknown as Array<{ secret_enc: string }>;
+  if (!rows[0]) throw new UpstreamAuthError("Unknown PMS account.");
+  return decrypt(rows[0].secret_enc);
+}
+
+/** A GET on the real PMS, with one fresh-token retry on a 401 (no token for a static-key PMS). */
 export async function upstreamGet(u: Upstream, path: string, params: URLSearchParams): Promise<UpstreamResponse> {
   const url = new URL(u.apiBaseUrl.replace(/\/+$/, "") + "/" + path.replace(/^\/+/, ""));
   params.forEach((v, k) => url.searchParams.append(k, v));
+  if (usesStaticKey(u.pms)) {
+    const res = await fetch(url, {
+      headers: { "x-api-key": await upstreamSecret(u.id), accept: "application/json" },
+      cache: "no-store",
+    });
+    return { status: res.status, headers: res.headers, text: await res.text() };
+  }
   for (let attempt = 0; ; attempt++) {
     const token = await upstreamToken(u.id, attempt > 0);
     const res = await fetch(url, {

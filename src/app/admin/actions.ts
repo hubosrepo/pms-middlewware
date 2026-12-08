@@ -4,10 +4,10 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { requireAdmin } from "@/lib/session";
 import { randomId } from "@/lib/crypto";
-import { isPms } from "@/lib/pms";
+import { isPms, rentzzTenantOf, usesStaticKey } from "@/lib/pms";
 import { deleteUpstream, getUpstream, parseJson, saveUpstream, upstreamGet, upstreamPost, upstreamToken } from "@/lib/upstream";
 import { refreshProperties } from "@/lib/properties";
-import { createKey, deleteKey, renameKey, rotateSecret, setKeyAllowed, setRevoked } from "@/lib/keys";
+import { createKey, deleteKey, getKey, renameKey, rotateSecret, setKeyAllowed, setRevoked } from "@/lib/keys";
 
 const text = (f: FormData, k: string) => String(f.get(k) ?? "").trim();
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -23,13 +23,15 @@ export async function addUpstreamAction(f: FormData) {
   const id = randomId("acc");
   try {
     if (!isPms(pms)) throw new Error("Alegeți PMS-ul.");
-    if (!text(f, "name") || !text(f, "clientId") || !text(f, "secret")) throw new Error("Numele, ID-ul și secretul sunt obligatorii.");
+    // Rentzz has one credential, the key: its tenant is the account's id.
+    const clientId = usesStaticKey(pms) ? text(f, "clientId") || rentzzTenantOf(text(f, "secret")) : text(f, "clientId");
+    if (!text(f, "name") || !clientId || !text(f, "secret")) throw new Error("Numele, ID-ul și secretul sunt obligatorii.");
     await saveUpstream({
       id,
       isNew: true,
       name: text(f, "name"),
       pms,
-      clientId: text(f, "clientId"),
+      clientId,
       secret: text(f, "secret"),
       apiBaseUrl: httpsOrBlank(text(f, "apiBaseUrl")),
       tokenUrl: httpsOrBlank(text(f, "tokenUrl")),
@@ -77,9 +79,14 @@ export async function testUpstreamAction(f: FormData) {
   let back = "";
   try {
     // The cached token: Guesty allows ~5 new ones a day, a test must not spend one.
-    await upstreamToken(id);
+    if (!usesStaticKey(u.pms)) await upstreamToken(id);
     let count: number | null = null;
-    if (u.pms === "pynbooking") {
+    if (u.pms === "rentzz") {
+      const res = await upstreamGet(u, "properties", new URLSearchParams());
+      if (res.status >= 400) throw new Error(`${res.status} ${res.text.slice(0, 200)}`);
+      const j = parseJson(res.text) as unknown;
+      count = Array.isArray(j) ? j.length : Array.isArray((j as { value?: unknown[] } | null)?.value) ? (j as { value: unknown[] }).value.length : null;
+    } else if (u.pms === "pynbooking") {
       const res = await upstreamPost(u, "/api-client/room/list/", {});
       const env = parseJson(res.text) as { status?: string; data?: { items?: unknown[] } } | null;
       if (res.status >= 400 || env?.status === "error") throw new Error(`${res.status} ${res.text.slice(0, 200)}`);
@@ -125,7 +132,9 @@ export async function rotateSecretAction(keyId: string): Promise<SecretResult> {
   requireAdmin();
   const secret = await rotateSecret(keyId);
   revalidatePath(`/admin/keys/${keyId}`);
-  return { ok: true, keyId, clientId: "", secret };
+  // A static-key PMS (Rentzz) is configured with ONE value, client id + secret,
+  // so the new secret is shown with its client id.
+  return { ok: true, keyId, clientId: (await getKey(keyId))?.clientId ?? "", secret };
 }
 
 export async function saveAllowedAction(keyId: string, allowed: string[]): Promise<{ ok: true; count: number } | { ok: false; error: string }> {

@@ -56,6 +56,21 @@ export async function refreshProperties(upstreamId: string): Promise<{ count: nu
         address: [str(r.property?.name), str(r.room_type?.name)].filter(Boolean).join(" · "),
         parent: str(r.property?.id),
       });
+  } else if (u.pms === "rentzz") {
+    for (let skip = 0; skip < 20_000; skip += 200) {
+      const p = new URLSearchParams({ $orderby: "propertyId", $top: "200", $skip: String(skip) });
+      const res = await upstreamGet(u, "properties", p);
+      if (res.status >= 400) throw new Error(`Rentzz ${res.status}: ${res.text.slice(0, 300)}`);
+      const j = parseJson(res.text) as unknown;
+      const rows = (Array.isArray(j) ? j : ((j as { value?: unknown[] } | null)?.value ?? [])) as Array<Record<string, any>>;
+      for (const p of rows)
+        found.push({
+          id: str(p.propertyId ?? p.id),
+          name: str(p.name) || str(p.propertyId),
+          address: [str(p.street), str(p.streetNumber)].filter(Boolean).join(" ") + (p.isArchived ? " · arhivată" : ""),
+        });
+      if (rows.length < 200) break;
+    }
   } else if (u.pms === "guesty") {
     let after = "";
     for (let page = 0; page < 200; page++) {

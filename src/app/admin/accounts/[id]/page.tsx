@@ -46,16 +46,19 @@ export default async function AccountPage({
       <section className="card">
         <h2>Ce se pune în HubOS</h2>
         <p className="faint">
-          În HubOS, pe pagina integrării {d.label}, cardul Conexiune: alegeți „Prin middleware” și lipiți aceste adrese, apoi
-          Client ID-ul și secretul unei chei de mai jos.
+          {urls.tokenUrl
+            ? `În HubOS, pe pagina integrării ${d.label}, cardul Conexiune: alegeți „Prin middleware” și lipiți aceste adrese, apoi Client ID-ul și secretul unei chei de mai jos.`
+            : `În HubOS, pe pagina integrării ${d.label}, cardul Conexiune: alegeți „Prin middleware” și lipiți această adresă, apoi cheia API (X-API-KEY) a unei chei de mai jos.`}
         </p>
         <div style={{ display: "grid", gap: 6 }}>
           <div>
             Base URL: <CopyText value={urls.apiBaseUrl} />
           </div>
-          <div>
-            Token URL: <CopyText value={urls.tokenUrl} />
-          </div>
+          {urls.tokenUrl ? (
+            <div>
+              Token URL: <CopyText value={urls.tokenUrl} />
+            </div>
+          ) : null}
         </div>
       </section>
 

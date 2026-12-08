@@ -43,9 +43,15 @@ export default async function KeyPage({ params, searchParams }: { params: { id: 
           <div>
             Base URL: <CopyText value={urls.apiBaseUrl} />
           </div>
-          <div>
-            Token URL: <CopyText value={urls.tokenUrl} />
-          </div>
+          {urls.tokenUrl ? (
+            <div>
+              Token URL: <CopyText value={urls.tokenUrl} />
+            </div>
+          ) : (
+            <div className="faint">
+              Cheia API (X-API-KEY) este Client ID-ul, un punct și secretul: <span className="mono">{key.clientId}.…</span>
+            </div>
+          )}
           <div className="faint">Secretul a fost afișat o singură dată, la generare. Dacă s-a pierdut, generați unul nou.</div>
         </div>
         <div className="mt">
