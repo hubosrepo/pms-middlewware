@@ -14,16 +14,16 @@ import { pmsError } from "./auth";
  *    properties the key allows, ordered by id, and the client's `$skip` /
  *    `$top` applied to what is left - so paging works on the allowed list.
  *  - One property (`/properties/{id}`): only an allowed one.
- *  - Short-term bookings (`/short-term/tenants`): the client's query is sent on
- *    with the allowed properties ADDED to its `$filter` (`propertyId in (…)`),
- *    so paging and counts stay exact, and every row is checked again here.
+ *  - Short-term bookings (`/short-term/tenants`): the account's bookings are
+ *    read by position (no `$filter` - an unknown field answers 500), the
+ *    allowed properties' kept, and the client's `$skip` / `$top` applied.
  *  Any other endpoint answers 403.
  */
 
 type Raw = Record<string, any>;
 const str = (v: unknown) => (v === null || v === undefined ? "" : String(v));
 
-/** The booking's property field (OData name). */
+/** The booking's property field. */
 const BOOKING_PROPERTY = "propertyId";
 const PAGE = 200;
 const MAX_PAGES = 100;
@@ -102,20 +102,27 @@ export async function rentzzProxy(req: Request, segments: string[], key: ApiKey,
     }
 
     if (path === "short-term/tenants") {
-      const ids = [...allowed].filter((id) => /^\d+$/.test(id));
-      if (!ids.length) {
+      if (!allowed.size) {
         await log(200, { rowsIn: 0, rowsOut: 0 });
         return Response.json([], { headers: { "cache-control": "no-store" } });
       }
-      const p = new URLSearchParams(query);
-      const scope = `${BOOKING_PROPERTY} in (${ids.join(",")})`;
-      const filter = query.get("$filter");
-      p.set("$filter", filter ? `(${filter}) and ${scope}` : scope);
-      const data = await call("/short-term/tenants", p);
-      const { rows, wrap } = listOf(data);
-      const kept = rows.filter((b) => allowed.has(bookingProperty(b)));
-      await log(200, { rowsIn: rows.length, rowsOut: kept.length });
-      return Response.json(wrap(kept), { headers: { "cache-control": "no-store" } });
+      // No `$filter` is added (or passed on): the booking DTO is not in
+      // Rentzz's swagger and a query naming a field it lacks answers 500. So
+      // the account's bookings are read by position, the allowed ones kept, and
+      // the client's `$skip` / `$top` applied to what is left.
+      const all: Raw[] = [];
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const p = new URLSearchParams({ $top: String(PAGE), $skip: String(page * PAGE) });
+        const { rows } = listOf(await call("/short-term/tenants", p));
+        all.push(...rows);
+        if (rows.length < PAGE) break;
+      }
+      const kept = all.filter((b) => allowed.has(bookingProperty(b)));
+      const skip = Math.max(0, Number(query.get("$skip")) || 0);
+      const top = Number(query.get("$top"));
+      const out = kept.slice(skip, Number.isFinite(top) && top > 0 ? skip + top : undefined);
+      await log(200, { rowsIn: all.length, rowsOut: out.length });
+      return Response.json(out, { headers: { "cache-control": "no-store" } });
     }
 
     await log(403, { error: "not exposed" });

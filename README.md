@@ -79,8 +79,9 @@ cale nelistată mai jos primește 403.
 - `GET /properties`: lista contului, păstrate doar proprietățile permise, ordonate după id;
   `$skip` / `$top` ale clientului se aplică pe lista permisă.
 - `GET /properties/{id}`: 404 pentru o proprietate nepermisă.
-- `GET /short-term/tenants`: restricția intră în `$filter` (`propertyId in (…)`, adăugată la
-  filtrul clientului), deci paginarea rămâne exactă; rândurile sunt verificate încă o dată.
+- `GET /short-term/tenants`: rezervările contului se citesc pe poziție (fără `$filter`: un câmp
+  necunoscut întoarce 500), se păstrează cele ale proprietăților permise, iar `$skip` / `$top`
+  ale clientului se aplică pe ce rămâne.
 - Orice alt endpoint: 403.
 
 Token-ul către PMS e emis o singură dată și păstrat (criptat) până expiră: Guesty permite
